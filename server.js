@@ -99,13 +99,28 @@ app.put("/api/products/:id",auth,async(req,res)=>{
 });
 app.delete("/api/products/:id",auth,admin,async(req,res)=>{try{const [r]=await pool.execute("DELETE FROM products WHERE id=?",[req.params.id]);if(!r.affectedRows)return res.status(404).json({error:"A termék nem található."});res.json({ok:true});}catch(e){res.status(409).json({error:"A termék már szerepelhet kiadási naplóban; inkább ne töröld."});}});
 app.get("/api/events",auth,async(_req,res)=>{const [r]=await pool.query(`SELECT e.*,u.user_code created_by_code FROM events e JOIN users u ON u.id=e.created_by ORDER BY e.created_at DESC`);res.json(r);});
-app.post("/api/events",auth,async(req,res)=>{const {name,location,starts_on,ends_on}=req.body||{};if(!name?.trim())return res.status(400).json({error:"Az esemény neve kötelező."});try{const [r]=await pool.execute("INSERT INTO events(name,location,starts_on,ends_on,created_by) VALUES(?,?,?,?,?)",[name.trim(),location?.trim()||null,starts_on||null,ends_on||null,req.user.id]);res.status(201).json({id:r.insertId});}catch(e){console.error(e);res.status(500).json({error:"Nem sikerült létrehozni az eseményt."});}});
-app.get("/api/events/:id/products",auth,async(req,res)=>{const [r]=await pool.execute(`SELECT ep.id,ep.quantity,ep.returned_quantity,ep.unit,ep.added_at,u.user_code,u.full_name,p.name product_name,p.location FROM event_products ep JOIN users u ON u.id=ep.added_by JOIN products p ON p.id=ep.product_id WHERE ep.event_id=? ORDER BY ep.added_at DESC`,[req.params.id]);res.json(r);});
+app.post("/api/events",auth,admin,async(req,res)=>{
+ const {name,location,starts_on,ends_on,requirements=[]}=req.body||{};
+ if(!name?.trim())return res.status(400).json({error:"Az esemény neve kötelező."});
+ if(!Array.isArray(requirements)||requirements.length===0)return res.status(400).json({error:"Adj meg legalább egy szükséges terméket és mennyiséget."});
+ const clean=requirements.map(x=>({product_id:Number(x.product_id),quantity:Number(x.quantity)}));
+ if(clean.some(x=>!Number.isInteger(x.product_id)||x.product_id<1||!Number.isInteger(x.quantity)||x.quantity<1)||new Set(clean.map(x=>x.product_id)).size!==clean.length)return res.status(400).json({error:"A termékek legyenek egyediek, a mennyiség pedig legalább 1 egész szám."});
+ const c=await pool.getConnection();try{await c.beginTransaction();
+  const [ins]=await c.execute("INSERT INTO events(name,location,starts_on,ends_on,created_by) VALUES(?,?,?,?,?)",[name.trim(),location?.trim()||null,starts_on||null,ends_on||null,req.user.id]);
+  for(const item of clean){const [pr]=await c.execute("SELECT id FROM products WHERE id=?",[item.product_id]);if(!pr.length)throw new Error("A megadott termékek egyike nem található.");await c.execute("INSERT INTO event_requirements(event_id,product_id,required_quantity) VALUES(?,?,?)",[ins.insertId,item.product_id,item.quantity]);}
+  await c.commit();res.status(201).json({id:ins.insertId});
+ }catch(e){await c.rollback();console.error(e);res.status(400).json({error:e.message||"Nem sikerült létrehozni az eseményt."});}finally{c.release();}
+});
+app.get("/api/events/:id/requirements",auth,async(req,res)=>{
+ const [r]=await pool.execute(`SELECT er.id,er.product_id,er.required_quantity,p.name product_name,p.unit,p.location,COALESCE(SUM(ep.quantity-ep.returned_quantity-COALESCE(ep.consumed_quantity,0)),0) AS event_quantity FROM event_requirements er JOIN products p ON p.id=er.product_id LEFT JOIN event_products ep ON ep.event_id=er.event_id AND ep.product_id=er.product_id WHERE er.event_id=? GROUP BY er.id,er.product_id,er.required_quantity,p.name,p.unit,p.location ORDER BY p.name`,[req.params.id]);
+ res.json(r.map(x=>({...x,checked:Number(x.event_quantity)>=Number(x.required_quantity)})));
+});
+app.get("/api/events/:id/products",auth,async(req,res)=>{const [r]=await pool.execute(`SELECT ep.id,ep.quantity,ep.returned_quantity,COALESCE(ep.consumed_quantity,0) consumed_quantity,ep.unit,ep.added_at,u.user_code,u.full_name,p.name product_name,p.location FROM event_products ep JOIN users u ON u.id=ep.added_by JOIN products p ON p.id=ep.product_id WHERE ep.event_id=? ORDER BY ep.added_at DESC`,[req.params.id]);res.json(r);});
 app.post("/api/events/:id/dispatch",auth,async(req,res)=>{
  const {product_id,quantity,note=""}=req.body||{};const q=Number(quantity);if(!Number.isInteger(q)||q<1)return res.status(400).json({error:"A mennyiség legalább 1 legyen."});
  const c=await pool.getConnection();try{await c.beginTransaction();
  const [ev]=await c.execute("SELECT id,status FROM events WHERE id=? FOR UPDATE",[req.params.id]);if(!ev.length||ev[0].status!=="active")throw new Error("Az esemény nem található vagy már lezárt.");
- const [pr]=await c.execute("SELECT id,name,quantity,unit FROM products WHERE id=? FOR UPDATE",[product_id]);if(!pr.length)throw new Error("A termék nem található.");if(pr[0].quantity<q)throw new Error(`Nincs elegendő készlet. Elérhető: ${pr[0].quantity} ${pr[0].unit}.`);
+ const [pr]=await c.execute("SELECT id,name,quantity,unit FROM products WHERE id=? FOR UPDATE",[product_id]);if(!pr.length)throw new Error("A termék nem található.");const [reqs]=await c.execute("SELECT required_quantity FROM event_requirements WHERE event_id=? AND product_id=?",[req.params.id,product_id]);if(!reqs.length)throw new Error("Ez a termék nincs felvéve az esemény szükséges termékei közé.");const [issued]=await c.execute("SELECT COALESCE(SUM(quantity-returned_quantity-COALESCE(consumed_quantity,0)),0) total FROM event_products WHERE event_id=? AND product_id=?",[req.params.id,product_id]);if(Number(issued[0].total)+q>Number(reqs[0].required_quantity))throw new Error(`A szükséges mennyiség ${reqs[0].required_quantity}. Már kiadva: ${issued[0].total}.`);if(pr[0].quantity<q)throw new Error(`Nincs elegendő készlet. Elérhető: ${pr[0].quantity} ${pr[0].unit}.`);
  await c.execute("UPDATE products SET quantity=quantity-? WHERE id=?",[q,product_id]);
  const [ep]=await c.execute("INSERT INTO event_products(event_id,product_id,quantity,unit,added_by) VALUES(?,?,?,?,?)",[req.params.id,product_id,q,pr[0].unit,req.user.id]);
  await c.execute("INSERT INTO stock_movements(product_id,event_id,event_product_id,user_id,movement_type,quantity,unit,note) VALUES(?,?,?,?, 'dispatch',?,?,?)",[product_id,req.params.id,ep.insertId,req.user.id,q,pr[0].unit,note||null]);
@@ -116,12 +131,21 @@ app.post("/api/event-products/:id/return",auth,async(req,res)=>{
  const q=Number(req.body.quantity);if(!Number.isInteger(q)||q<1)return res.status(400).json({error:"A mennyiség legalább 1 legyen."});
  const c=await pool.getConnection();try{await c.beginTransaction();
  const [r]=await c.execute(`SELECT ep.*,p.id pid FROM event_products ep JOIN products p ON p.id=ep.product_id WHERE ep.id=? FOR UPDATE`,[req.params.id]);
- if(!r.length)throw new Error("A rendezvénytermék nem található.");const ep=r[0];const outstanding=ep.quantity-ep.returned_quantity;if(q>outstanding)throw new Error(`Legfeljebb ${outstanding} adható vissza.`);
+ if(!r.length)throw new Error("A rendezvénytermék nem található.");const ep=r[0];const outstanding=ep.quantity-ep.returned_quantity-Number(ep.consumed_quantity||0);if(q>outstanding)throw new Error(`Legfeljebb ${outstanding} adható vissza.`);
  await c.execute("UPDATE event_products SET returned_quantity=returned_quantity+? WHERE id=?",[q,ep.id]);
  await c.execute("UPDATE products SET quantity=quantity+? WHERE id=?",[q,ep.pid]);
  await c.execute("INSERT INTO stock_movements(product_id,event_id,event_product_id,user_id,movement_type,quantity,unit) VALUES(?,?,?,?, 'return',?,?)",[ep.product_id,ep.event_id,ep.id,req.user.id,q,ep.unit]);
  await c.commit();res.json({ok:true,message:`${q} ${ep.unit} visszavétele rögzítve.`});
  }catch(e){await c.rollback();res.status(400).json({error:e.message||"Nem sikerült a visszavétel."});}finally{c.release();}
+});
+app.post("/api/event-products/:id/consume",auth,async(req,res)=>{
+ const q=Number(req.body.quantity);const note=String(req.body.note||"").trim();if(!Number.isInteger(q)||q<1)return res.status(400).json({error:"A felhasznált mennyiség legalább 1 legyen."});
+ const c=await pool.getConnection();try{await c.beginTransaction();
+  const [rows]=await c.execute("SELECT * FROM event_products WHERE id=? FOR UPDATE",[req.params.id]);if(!rows.length)throw new Error("Az eseménytermék nem található.");const ep=rows[0];const available=ep.quantity-ep.returned_quantity-Number(ep.consumed_quantity||0);if(q>available)throw new Error(`Legfeljebb ${available} ${ep.unit} használható fel.`);
+  await c.execute("UPDATE event_products SET consumed_quantity=COALESCE(consumed_quantity,0)+? WHERE id=?",[q,ep.id]);
+  await c.execute("INSERT INTO stock_movements(product_id,event_id,event_product_id,user_id,movement_type,quantity,unit,note) VALUES(?,?,?,?,'consume',?,?,?)",[ep.product_id,ep.event_id,ep.id,req.user.id,q,ep.unit,note||null]);
+  await c.commit();res.json({ok:true,message:`${q} ${ep.unit} felhasználása rögzítve.`});
+ }catch(e){await c.rollback();res.status(400).json({error:e.message||"Nem sikerült rögzíteni a felhasználást."});}finally{c.release();}
 });
 app.get("/api/movements",auth,async(req,res)=>{const [r]=await pool.query(`SELECT sm.id,sm.movement_type,sm.quantity,sm.unit,sm.note,sm.created_at,p.name product_name,e.name event_name,u.user_code,u.full_name FROM stock_movements sm JOIN products p ON p.id=sm.product_id LEFT JOIN events e ON e.id=sm.event_id JOIN users u ON u.id=sm.user_id ORDER BY sm.created_at DESC LIMIT 300`);res.json(r);});
 const port=Number(process.env.PORT||3000);
