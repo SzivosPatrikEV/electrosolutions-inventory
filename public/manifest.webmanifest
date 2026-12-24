@@ -1,0 +1,9 @@
+{
+  "name": "Electro Solutions Leltár",
+  "short_name": "ES Leltár",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080e18",
+  "theme_color": "#080e18",
+  "icons": []
+}
